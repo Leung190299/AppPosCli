@@ -1,4 +1,6 @@
-# Resolve react_native_pods.rb with node to allow for hoisting
+# frozen_string_literal: true
+
+# 1️⃣ Resolve react_native_pods.rb with node to allow for hoisting
 require Pod::Executable.execute_command('node', ['-p',
   'require.resolve(
     "react-native/scripts/react_native_pods.rb",
@@ -8,28 +10,77 @@ require Pod::Executable.execute_command('node', ['-p',
 platform :ios, min_ios_version_supported
 prepare_react_native_project!
 
-linkage = ENV['USE_FRAMEWORKS']
-if linkage != nil
-  Pod::UI.puts "Configuring Pod with #{linkage}ally linked Frameworks".green
-  use_frameworks! :linkage => linkage.to_sym
-end
+# 2️⃣ Sử dụng dynamic frameworks để fix Swift header issue
+use_frameworks! :linkage => :dynamic
 
 target 'AppPosCli' do
   config = use_native_modules!
 
   use_react_native!(
     :path => config[:reactNativePath],
-    # An absolute path to your application root.
-    :app_path => "#{Pod::Config.instance.installation_root}/.."
+    :app_path => "#{Pod::Config.instance.installation_root}/..",
+    :fabric_enabled => true,
+    :hermes_enabled => true
   )
+  # --- KeepAwake with JSI ---
+  pod 'react-native-keep-awake', :path => '../node_modules/react-native-keep-awake' do
+    pod 'React-Codegen', :path => "../node_modules/react-native/ReactCommon/react/renderer"
+    pod 'ReactCommon', :path => "../node_modules/react-native/ReactCommon"
+  end
+  # --- Firebase v12.x ---
+  firebase_version = '~> 12.3.0'
+  pod 'FirebaseCore', firebase_version
+  pod 'FirebaseCoreInternal', firebase_version
+  pod 'FirebaseInstallations', firebase_version
+  pod 'FirebaseAuth', firebase_version
+  pod 'FirebaseMessaging', firebase_version
+  pod 'GoogleUtilities', '~> 8.0'
+  pod 'FirebaseAuthInterop'
+  pod 'FirebaseCoreExtension'
+  pod 'RecaptchaInterop'
+  pod 'FirebaseAppCheckInterop'
 
+  # --- Google Sign-In / AppAuth ---
+  pod 'AppAuth', '~> 1.6.2'
+  pod 'GTMAppAuth', '~> 2.0.0'
+  pod 'GTMSessionFetcher', '~> 3.5.0'
+
+  # 3️⃣ Pre-install: ép tất cả Firebase + AppAuth thành dynamic framework
+  pre_install do |installer|
+    installer.pod_targets.each do |pod|
+      if pod.name.start_with?('Firebase') || ['AppAuth', 'GTMAppAuth'].include?(pod.name)
+        puts "⚙️ Forcing dynamic framework for #{pod.name}"
+        def pod.static_framework?; false end
+      end
+    end
+  end
+
+  # 4️⃣ Post-install: fix build settings
   post_install do |installer|
-    # https://github.com/facebook/react-native/blob/main/packages/react-native/scripts/react_native_pods.rb#L197-L202
-    react_native_post_install(
-      installer,
-      config[:reactNativePath],
-      :mac_catalyst_enabled => false,
-      # :ccache_enabled => true
-    )
+    react_native_post_install(installer, config[:reactNativePath], mac_catalyst_enabled: false)
+
+    # Fix simulator Apple Silicon
+    installer.pods_project.build_configurations.each do |config|
+      config.build_settings["EXCLUDED_ARCHS[sdk=iphonesimulator*]"] = "arm64"
+    end
+
+    # Fix Swift compiler và module headers
+    installer.pods_project.targets.each do |target|
+      target.build_configurations.each do |config|
+        config.build_settings["BUILD_LIBRARY_FOR_DISTRIBUTION"] = "YES"
+        config.build_settings["DEFINES_MODULE"] = "YES"
+        config.build_settings["CLANG_ENABLE_MODULES"] = "YES"
+        config.build_settings["VERIFY_EMITTED_MODULE_INTERFACE"] = "NO"
+
+        if ['AppAuth', 'GTMAppAuth', 'FirebaseAuth'].include?(target.name)
+          config.build_settings['SWIFT_VERSION'] = '5.0'
+          config.build_settings['CLANG_ENABLE_MODULE_DEBUGGING'] = 'NO'
+        end
+
+        if target.name.start_with?('RNFB')
+          config.build_settings['CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES'] = 'YES'
+        end
+      end
+    end
   end
 end
